@@ -62,6 +62,9 @@ const recognizers = createRecognizers({
       capture.offer(scan, { model: personInfo && personInfo.model, video: [v.videoWidth, v.videoHeight] });
     },
   },
+  signCollect: {
+    onCandidate: (item) => capture.offerSign(item),
+  },
 });
 const personRecognizer = recognizers.find((r) => r.id === 'pedestrian');
 const pipeline = new Pipeline($('cam'), recognizers, {
@@ -169,11 +172,11 @@ function renderModel() {
 // 学習用の保存の表示。取り出しは、止まっているときだけできる。
 function renderCapture() {
   const moving = isMoving();
-  const none = capture.status !== 'ready' || capture.count === 0;
+  const none = capture.status !== 'ready' || capture.total === 0;
   $('capText').textContent =
     capture.status === 'unavailable'
       ? '学習用の保存 使えません'
-      : `学習用の保存 ${capture.count}/${capture.limit}${capture.full ? '（いっぱい）' : ''}`;
+      : `学習用の保存 人 ${capture.count}/${capture.limit}${capture.full ? '（満）' : ''}・標識 ${capture.signCount}/${capture.signLimit}${capture.signFull ? '（満）' : ''}`;
   $('capSave').disabled = none || moving;
   $('capClear').disabled = none || moving;
   $('capClear').textContent = Date.now() - clearArmedAt < 4000 ? 'もう一度で消去' : '消去';

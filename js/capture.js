@@ -1,10 +1,12 @@
 // 学習用の画像の保存。モデルが「人かもしれない」と迷った場面（確からしさが中くらい）のタイルを、端末の中にためる。
+// あわせて、「止まれ」の標識かもしれない場面（赤い逆三角の候補）の周りを切り出してためる（別の入れ物・別の上限）。
 // ためた画像は、停車中に ZIP にまとめて取り出す。端末の外へは自動で送らない。位置情報は記録しない。
 
 import { zipParts } from './zip.js';
 
 const DB_NAME = 'drivingAwareCapture';
 const STORE = 'items';
+const SIGN_STORE = 'signs';
 
 function req(r) {
   return new Promise((resolve, reject) => {
@@ -46,8 +48,11 @@ export function hasNewUncertain(dets, prev, low, high, sameIou = 0.5) {
 }
 
 export class Capture {
-  constructor({ limit = 1000, minGapMs = 1000, low = 0.3, high = 0.5, onChange } = {}) {
+  constructor({ limit = 1000, signLimit = 300, minGapMs = 1000, low = 0.3, high = 0.5, onChange } = {}) {
     this.limit = limit;
+    this.signLimit = signLimit;
+    this.signCount = 0;
+    this.signSaving = false;
     this.minGapMs = minGapMs;
     this.low = low;
     this.high = high;
@@ -63,10 +68,15 @@ export class Capture {
 
   async init() {
     try {
-      const open = indexedDB.open(DB_NAME, 1);
-      open.onupgradeneeded = () => open.result.createObjectStore(STORE, { autoIncrement: true });
+      const open = indexedDB.open(DB_NAME, 2);
+      open.onupgradeneeded = () => {
+        const db = open.result;
+        if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { autoIncrement: true });
+        if (!db.objectStoreNames.contains(SIGN_STORE)) db.createObjectStore(SIGN_STORE, { autoIncrement: true });
+      };
       this.db = await req(open);
       this.count = await req(this.db.transaction(STORE).objectStore(STORE).count());
+      this.signCount = await req(this.db.transaction(SIGN_STORE).objectStore(SIGN_STORE).count());
       this.status = 'ready';
     } catch (err) {
       this.status = 'unavailable';
@@ -77,6 +87,56 @@ export class Capture {
 
   get full() {
     return this.count >= this.limit;
+  }
+
+  get signFull() {
+    return this.signCount >= this.signLimit;
+  }
+
+  get total() {
+    return this.count + this.signCount;
+  }
+
+  /** item: sign-collect.js の onCandidate から（crop, box, frameBox, taper, white, video） */
+  offerSign(item) {
+    if (this.status !== 'ready' || this.signSaving || this.signFull) return;
+    this.signSaving = true;
+    this.saveSign(item)
+      .catch((err) => console.error('[capture]', err))
+      .finally(() => {
+        this.signSaving = false;
+        this.onChange();
+      });
+  }
+
+  async toJpeg(crop) {
+    if (!this.canvas) this.canvas = document.createElement('canvas');
+    this.canvas.width = crop.width;
+    this.canvas.height = crop.height;
+    this.canvas.getContext('2d').putImageData(new ImageData(crop.data, crop.width, crop.height), 0, 0);
+    const blob = await new Promise((resolve) => this.canvas.toBlob(resolve, 'image/jpeg', 0.92));
+    if (!blob) throw new Error('JPEG にできません');
+    return blob.arrayBuffer();
+  }
+
+  async saveSign(item) {
+    const { crop } = item;
+    const jpg = await this.toJpeg(crop);
+    const now = new Date();
+    const file = `s_${stamp(now)}_${pad(now.getMilliseconds(), 3)}.jpg`;
+    const r1 = (v) => +v.toFixed(1);
+    const meta = {
+      file,
+      type: 'sign-candidate',
+      time: now.toISOString(),
+      video: item.video ?? null,
+      crop: { x: +crop.x.toFixed(4), y: +crop.y.toFixed(4), w: +crop.w.toFixed(4), h: +crop.h.toFixed(4) }, // 映像全体に対する比
+      size: [crop.width, crop.height],
+      // 赤い逆三角の塊の外枠（画像の中の画素、左上が x, y）。正解ではない下書き。標識でないものも多い
+      boxes: [{ x: r1(item.box.x), y: r1(item.box.y), w: r1(item.box.w), h: r1(item.box.h), taper: item.taper, white: item.white }],
+    };
+    await req(this.db.transaction(SIGN_STORE, 'readwrite').objectStore(SIGN_STORE).add({ meta, jpg }));
+    this.signCount++;
   }
 
   /** scan: { index, crop, dets, time }（人の検出モジュールから）。info: { model, video } */
@@ -98,12 +158,7 @@ export class Capture {
 
   async save(scan, info) {
     const { crop } = scan;
-    if (!this.canvas) this.canvas = document.createElement('canvas');
-    this.canvas.width = crop.width;
-    this.canvas.height = crop.height;
-    this.canvas.getContext('2d').putImageData(new ImageData(crop.data, crop.width, crop.height), 0, 0);
-    const blob = await new Promise((resolve) => this.canvas.toBlob(resolve, 'image/jpeg', 0.9));
-    if (!blob) throw new Error('JPEG にできません');
+    const jpg = await this.toJpeg(crop); // 先に読む（保存の手続きを開いたまま待つと、手続きが閉じてしまう）
     const now = new Date();
     const file = `p_${stamp(now)}_${pad(now.getMilliseconds(), 3)}_t${scan.index}.jpg`;
     const meta = {
@@ -118,35 +173,41 @@ export class Capture {
       vehicles: (scan.vehicles ?? []).map(fmt), // 車の枠
       dropped: (scan.dropped ?? []).map(fmt), // 車の中に出たので外した「人」の枠
     };
-    const jpg = await blob.arrayBuffer(); // 先に読む（保存の手続きを開いたまま待つと、手続きが閉じてしまう）
     await req(this.db.transaction(STORE, 'readwrite').objectStore(STORE).add({ meta, jpg }));
     this.count++;
   }
 
   async exportZip() {
     const items = await req(this.db.transaction(STORE).objectStore(STORE).getAll());
+    const signs = await req(this.db.transaction(SIGN_STORE).objectStore(SIGN_STORE).getAll());
     const enc = new TextEncoder();
     const files = items.map((it) => ({ name: `images/${it.meta.file}`, data: new Uint8Array(it.jpg) }));
     files.push({ name: 'labels.json', data: enc.encode(JSON.stringify(items.map((it) => it.meta), null, 1)) });
+    for (const it of signs) files.push({ name: `signs/${it.meta.file}`, data: new Uint8Array(it.jpg) });
+    if (signs.length) files.push({ name: 'signs.json', data: enc.encode(JSON.stringify(signs.map((it) => it.meta), null, 1)) });
     files.push({
       name: 'README.txt',
       data: enc.encode(
         '運転環境認識（試作）の学習用データ\n' +
           'images/     モデルが「人かもしれない」と迷った場面の画像（416×416）\n' +
           'labels.json 画像ごとの枠とモデルの確からしさ。正解ではありません（人が確認して直すための下書き）\n' +
+          'signs/      「止まれ」の標識かもしれない場面（赤い逆三角の塊）の周りを切り出した正方形の画像（一辺は最大 320）\n' +
+          'signs.json  その赤い塊の外枠。正解ではありません。標識でないもの（赤い看板など）も多く入ります\n' +
           '通行人の顔や車のナンバーが写っていることがあります。取り扱いに注意してください。\n',
       ),
     });
     return {
       name: `driving-aware-${stamp(new Date())}.zip`,
       blob: new Blob(zipParts(files), { type: 'application/zip' }),
-      count: items.length,
+      count: items.length + signs.length,
     };
   }
 
   async clear() {
     await req(this.db.transaction(STORE, 'readwrite').objectStore(STORE).clear());
+    await req(this.db.transaction(SIGN_STORE, 'readwrite').objectStore(SIGN_STORE).clear());
     this.count = 0;
+    this.signCount = 0;
     this.onChange();
   }
 }
